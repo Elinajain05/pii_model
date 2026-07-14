@@ -1,0 +1,9 @@
+# Training-only dependencies (install in a separate venv or alongside server deps)
+torch>=2.0
+transformers>=4.40
+datasets>=2.18
+accelerate>=0.28
+safetensors>=0.4
+seqeval>=1.2
+numpy>=1.24
+huggingface_hub>=0.23
