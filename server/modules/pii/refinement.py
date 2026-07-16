@@ -58,6 +58,32 @@ SUPPLEMENTAL_PII_RULES: List[Tuple[str, Pattern[str]]] = [
     ),
 ]
 
+# Structured pass run before the model (IDs + contact + dates).
+PRIORITY_PII_RULES: List[Tuple[str, Pattern[str]]] = [
+    *SUPPLEMENTAL_PII_RULES,
+    (
+        "PHONE",
+        re.compile(
+            r"(?:\+91[\s-]?)?(?:\d{10}|\d{5}[\s-]\d{5})"
+            r"|\b(?:\d{3}[\s.-]?\d{3}[\s.-]?\d{4})\b"
+        ),
+    ),
+    (
+        "EMAIL",
+        re.compile(
+            r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "DATE_TIME",
+        re.compile(
+            r"\b(?:\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}"
+            r"|\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})\b"
+        ),
+    ),
+]
+
 LABELED_FIELD_LINE = re.compile(
     r"^(?P<field>PAN|Aadhaar|Passport|Driving Licence|Voter ID|Bank Account|IFSC|"
     r"Credit Card|UPI ID|Date of Birth|Phone|Alternate Phone|Email|Name|Address)"
@@ -97,8 +123,8 @@ TRAILING_NOISE = re.compile(
 )
 
 NAME_STOPWORDS = {
-    "and", "or", "is", "my", "the", "from", "in", "at", "till", "here", "am", "i",
-    "for", "to", "with", "on", "who", "whose", "which", "that", "of",
+    "and", "or", ",", "is", "my", "the", "from", "in", "at", "till", "here", "am", "i",
+    "for", "to", "with", "has", "have", "on", "who", "whose", "which", "that", "of",
     "name", "email", "phone", "address", "city", "state", "applicant", "number",
     "met", "was", "were", "went", "said", "lives", "works", "called", "born",
 }
@@ -130,8 +156,33 @@ SUPPLEMENTAL_FIELD_LABELS = {
 }
 
 
-def refine_entities(text: str, raw_entities: List[dict]) -> List[dict]:
-    """Refine raw model spans, merge with labeled-field and regex fallbacks."""
+def extract_priority_entities(text: str) -> List[dict]:
+    """Regex + labeled-field pass. Runs before the model; wins on overlaps."""
+    labeled = _extract_labeled_fields(text)
+    fallbacks = _extract_pattern_fallbacks(text, labeled, rules=PRIORITY_PII_RULES)
+    merged = _drop_overridden_by_patterns(labeled, fallbacks)
+    merged.extend(fallbacks)
+    merged = _drop_partial_id_fragments(merged)
+    merged = _resolve_overlaps(merged)
+
+    seen: Set[Tuple[str, int, int]] = set()
+    unique: List[dict] = []
+    for entity in sorted(merged, key=lambda item: item["start"]):
+        key = (entity["entity_group"], entity["start"], entity["end"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(entity)
+    return unique
+
+
+def refine_entities(
+    text: str,
+    raw_entities: List[dict],
+    *,
+    supplement: bool = True,
+) -> List[dict]:
+    """Refine raw model spans. Optionally merge labeled-field/regex fallbacks."""
     sorted_raw = sorted(raw_entities, key=lambda item: item["start"])
     refined: List[dict] = []
 
@@ -160,6 +211,8 @@ def refine_entities(text: str, raw_entities: List[dict]) -> List[dict]:
         seen.add(key)
         unique.append(entity)
 
+    if not supplement:
+        return unique
     return _supplement_entities(text, unique)
 
 
@@ -283,6 +336,34 @@ def _looks_like_bank_account(text: str, start: int, end: int, value: str) -> boo
     return True
 
 
+def _looks_like_phone(value: str) -> bool:
+    digits = re.sub(r"\D", "", value)
+    if len(digits) < 10:
+        return False
+    if len(digits) > 10 and not digits.startswith("91"):
+        return False
+    return True
+
+
+# Clock times are not PII; keep calendar dates only.
+_CLOCK_TIME_ONLY = re.compile(
+    r"""^
+    \s*
+    (?:
+        \d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?   # 4:00, 4:00:00, 4:00 pm
+      | \d{1,2}\s*[ap]m                         # 4pm, 4 am
+    )
+    \s*$
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def is_clock_time_only(value: str) -> bool:
+    """True for time-of-day values like '4:00 pm' / '4am' (not calendar dates)."""
+    return bool(_CLOCK_TIME_ONLY.match(value or ""))
+
+
 def _expand_alnum_token(text: str, start: int, end: int) -> Tuple[int, int, str]:
     """Grow a span to the full contiguous alphanumeric token (e.g. KA + digits)."""
     while start > 0 and text[start - 1].isalnum():
@@ -373,6 +454,9 @@ def _extract_entity(text: str, entity: dict, limit_end: int) -> Optional[dict]:
         text, start, end, value
     ):
         return None
+    # Model DATE_TIME often covers clock times; those are not PII.
+    if label in {"DATE_TIME", "DATE", "DOB"} and is_clock_time_only(value):
+        return None
 
     return {
         "entity_group": label,
@@ -430,6 +514,7 @@ _LABEL_PRIORITY: Dict[str, int] = {
     "EMAIL": 80,
     "PHONE": 50,
     "DATE_TIME": 45,
+    "DATE": 45,
     "DOB": 45,
     "PERSON": 40,
     "ORG": 40,
@@ -596,10 +681,14 @@ def _extract_labeled_fields(text: str) -> List[dict]:
     return supplemental
 
 
-def _extract_pattern_fallbacks(text: str, entities: List[dict]) -> List[dict]:
+def _extract_pattern_fallbacks(
+    text: str,
+    entities: List[dict],
+    rules: Optional[List[Tuple[str, Pattern[str]]]] = None,
+) -> List[dict]:
     supplemental: List[dict] = []
 
-    for label, pattern in SUPPLEMENTAL_PII_RULES:
+    for label, pattern in rules or SUPPLEMENTAL_PII_RULES:
         for match in pattern.finditer(text):
             start, end = match.start(), match.end()
             value = match.group(0)
@@ -608,6 +697,8 @@ def _extract_pattern_fallbacks(text: str, entities: List[dict]) -> List[dict]:
             if label == "BANK_ACCOUNT" and not _looks_like_bank_account(
                 text, start, end, value
             ):
+                continue
+            if label == "PHONE" and not _looks_like_phone(value):
                 continue
             covering = [
                 e

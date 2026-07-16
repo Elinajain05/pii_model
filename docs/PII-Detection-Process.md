@@ -39,14 +39,16 @@ User types a prompt in Cursor
 ┌───────────────────────────────────────┐
 │  LAYER 2 — Inference Server           │
 │  Receives text                        │
-│  Forwards it to the model             │
+│  1) Regex + labeled fields first      │
+│     (IDs, email, phone, date, …)      │
+│  2) Forwards text to the model        │
 └───────────────────┬───────────────────┘
                     │
                     ▼
 ┌───────────────────────────────────────┐
 │  LAYER 3 — Fine-tuned DeBERTa Model   │
 │  Reads the text word by word          │
-│  Marks spans as PERSON, EMAIL, etc.   │
+│  Marks spans as PERSON, ORG, etc.     │
 │  Returns raw detections to inference  │
 └───────────────────┬───────────────────┘
                     │
@@ -54,8 +56,8 @@ User types a prompt in Cursor
 ┌───────────────────────────────────────┐
 │  LAYER 2 — Inference Server           │
 │  Refines model output                 │
-│  Runs regex to catch missed entities  │
-│  Combines both into one entity list   │
+│  Keeps model spans only in gaps       │
+│  (regex/labeled wins on overlaps)     │
 │  Returns entity list to the hook      │
 └───────────────────┬───────────────────┘
                     │
@@ -83,7 +85,7 @@ The model is trained on nine broad categories. The inference layer then splits a
 | EMAIL          | Email addresses                 |
 | PHONE          | Phone numbers                   |
 | ADDRESS        | Physical addresses              |
-| DATE_TIME      | Dates (mapped to Date of Birth) |
+| DATE_TIME      | Dates (mapped to DATE)          |
 | ID_NUMBER      | Government and financial IDs    |
 | CREDENTIAL     | Login or account credentials    |
 | ORGANIZATION   | Company or org names            |
@@ -100,7 +102,7 @@ After the model and inference layer work together, the system reports these **15
 | --- | ------------------- | ----------------------- |
 | 1   | **PAN**             | `ABCDE1234F`            |
 | 2   | **Aadhaar**         | `1234 5678 9012`        |
-| 3   | **Date of Birth**   | `15/08/1990`            |
+| 3   | **Date**            | `15/08/1990`            |
 | 4   | **Person**          | `Rahul Sharma`          |
 | 5   | **IFSC**            | `HDFC0001234`           |
 | 6   | **Address**         | `42 MG Road, Bangalore` |

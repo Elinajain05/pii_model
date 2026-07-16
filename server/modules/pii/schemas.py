@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 EntityType = Literal[
     "PAN",
     "AADHAAR",
-    "DOB",
+    "DATE",
     "PERSON",
     "IFSC",
     "ADDRESS",

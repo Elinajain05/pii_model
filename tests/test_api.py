@@ -63,6 +63,77 @@ def test_detect_empty_entities(client: TestClient) -> None:
     assert response.json()["entities"] == []
 
 
+def test_regex_priority_blocks_overlapping_model_span() -> None:
+    """Regex/labeled claims win; overlapping model spans are dropped."""
+    from server.modules.pii.schemas import Entity
+    from server.modules.pii.service import _merge_priority_first
+
+    priority = [
+        Entity(type="DATE", value="25/07/2026", start=10, end=20, risk_score=0.8),
+        Entity(type="EMAIL", value="a@b.com", start=30, end=37, risk_score=0.4),
+    ]
+    # Overlaps DATE; must drop. PERSON in a gap; must keep.
+    secondary = [
+        Entity(type="DATE", value="25/07/2026", start=10, end=20, risk_score=0.8),
+        Entity(type="PERSON", value="Ada", start=40, end=43, risk_score=0.7),
+    ]
+    merged = _merge_priority_first(priority, secondary)
+    assert [(e.type, e.start, e.end) for e in merged] == [
+        ("DATE", 10, 20),
+        ("EMAIL", 30, 37),
+        ("PERSON", 40, 43),
+    ]
+
+
+def test_any_date_labeled_as_date(client: TestClient) -> None:
+    """Every calendar date emits DATE (meetings and birthdates alike)."""
+    cases = [
+        ("meeting on 25/07/2026 at office", "25/07/2026"),
+        ("Applicant DOB is 15/08/1990", "15/08/1990"),
+        ("Date of Birth: 15/08/1990", "15/08/1990"),
+    ]
+    for text, value in cases:
+        response = client.post("/v1/pii/detect", json={"text": text})
+        assert response.status_code == 200, text
+        dates = [e for e in response.json()["entities"] if e["type"] == "DATE"]
+        assert len(dates) == 1, text
+        assert dates[0]["value"] == value, text
+
+
+def test_clock_time_not_classified_as_date() -> None:
+    """Time-of-day must not become DATE; calendar date must stay."""
+    from server.modules.pii.refinement import is_clock_time_only, refine_entities
+
+    assert is_clock_time_only("4:00 pm")
+    assert is_clock_time_only("4:00pm")
+    assert is_clock_time_only("4 am")
+    assert not is_clock_time_only("15/07/26")
+    assert not is_clock_time_only("15/07/2026")
+
+    text = "meeting at 4:00 pm please"
+    start = text.index("4:00 pm")
+    raw = [
+        {
+            "entity_group": "DATE_TIME",
+            "word": "4:00pm",
+            "score": 0.9,
+            "start": start,
+            "end": start + len("4:00 pm"),
+        }
+    ]
+    assert refine_entities(text, raw, supplement=False) == []
+
+    text2 = "townhall at 4:00 pm on 15/07/26"
+    from server.modules.pii.service import HybridDetector
+    from pathlib import Path
+
+    ents = HybridDetector(Path("storage/models/ner_model")).detect(text2)
+    dates = [e for e in ents if e.type == "DATE"]
+    assert len(dates) == 1
+    assert dates[0].value == "15/07/26"
+    assert not any(is_clock_time_only(e.value) for e in ents)
+
+
 def test_driving_licence_not_misclassified_as_bank_account(client: TestClient) -> None:
     """KA-prefixed DL digit runs must not become BANK_ACCOUNT."""
     text = (
@@ -161,7 +232,7 @@ def test_dataset_sample_input_output_shape(client: TestClient) -> None:
         assert entity["type"] in {
             "PAN",
             "AADHAAR",
-            "DOB",
+            "DATE",
             "PERSON",
             "IFSC",
             "ADDRESS",
